@@ -1,75 +1,75 @@
-.PHONY: all prepare compile clean \
-	install install-module install-lst install-grub-hackbgrt-conf install-grub \
-	uninstall uninstall-module uninstall-lst uninstall-grub-hackbgrt-conf uninstall-grub
+grub_src ?= grub
+platform ?= x86_64
+grubdir := $(abspath $(grub_src))
+contrib := $(CURDIR)/src
+build := build/$(platform)-efi
+core := $(build)/grub-core
+moddir := $(DESTDIR)/usr/lib/grub/$(platform)-efi
+listdir := $(DESTDIR)/usr/share/hackbgrt/$(platform)
 
-grubver=2.04
-platform=x86_64
-
+.PHONY: all prepare compile clean install install-module install-lst install-grub \
+        install-grub-hackbgrt-conf uninstall uninstall-module uninstall-lst \
+        uninstall-grub-hackbgrt-conf uninstall-grub
 all: compile
 
-grub-${grubver}.tar.xz:
-	curl -L -o grub-${grubver}.tar.xz https://ftp.gnu.org/gnu/grub/grub-${grubver}.tar.xz
-grub-${grubver}/README: grub-${grubver}.tar.xz
-	tar xf grub-${grubver}.tar.xz
-grub-${grubver}/grub-core/commands/efi/hackbgrt:
-	cp -r src/hackbgrt grub-${grubver}/grub-core/commands/efi/
-prepare: grub-${grubver}/README grub-${grubver}/grub-core/commands/efi/hackbgrt
-	if ! grep -q "name = hackbgrt;" grub-${grubver}/grub-core/Makefile.core.def; then \
-	  cat src/Makefile.core.def >> grub-${grubver}/grub-core/Makefile.core.def; \
-	  (cd grub-${grubver} && ./autogen.sh); \
+prepare:
+	@case "$(platform)" in x86_64|i386) ;; *) echo 'platform must be x86_64 or i386' >&2; exit 1 ;; esac
+	@cd "$(grubdir)" && export GRUB_CONTRIB="$(contrib)" && \
+	if test ! -x ./configure; then \
+	  ./bootstrap --skip-po --copy; \
+	elif ! test contrib -ef "$$GRUB_CONTRIB" || ! test -s grub-core/Makefile.core.am || \
+	     ! grep -q '^hackbgrt_module_SOURCES' grub-core/Makefile.core.am || \
+	     test "$$GRUB_CONTRIB/hackbgrt/Makefile.core.def" -nt grub-core/Makefile.core.am || \
+	     test grub-core/Makefile.core.def -nt grub-core/Makefile.core.am; then \
+	  ./autogen.sh; \
 	fi
-compile: prepare
-	cd grub-${grubver} && \
-	grub_build_mkfont_excuse="disabled" ./configure \
-	  --target=${platform} \
-	  --with-platform=efi \
-	  --prefix=/usr \
-	  --with-bootdir=/boot \
-	  --with-grubdir=grub \
-	  --disable-grub-mkfont \
-	  --disable-grub-mount \
-	  --disable-grub-themes \
-	  --disable-device-mapper \
-	  --disable-libzfs \
-	  --disable-dependency-tracking \
-	  --disable-werror && \
-	mkdir -p "build${platform}" && \
-	cd grub-core && \
-	make \
-	  grub_script.tab.h \
-	  grub_script.yy.h \
-	  hackbgrt.mod \
-	  moddep.lst \
-	  command.lst && \
-	cp hackbgrt.mod moddep.lst command.lst ../"build${platform}"/
+
+$(build)/Makefile: $(grubdir)/configure.ac Makefile | prepare
+	mkdir -p "$(build)"
+	cd "$(build)" && "$(grubdir)/configure" --target=$(platform) --with-platform=efi \
+	  --prefix=/usr --disable-grub-mkfont --disable-grub-mount --disable-grub-themes \
+	  --disable-device-mapper --disable-libzfs --disable-werror
+
+compile: $(build)/Makefile
+	@if grep -q '^HAVE_FONT_SOURCE = 1$$' "$(build)/Makefile"; then \
+	  $(MAKE) -C "$(build)" ascii.h widthspec.h; \
+	fi
+	$(MAKE) -C "$(core)" grub_script.tab.h grub_script.yy.h
+	$(MAKE) -C "$(core)" hackbgrt.mod command.lst
 
 clean:
-	rm -rf grub-${grubver} grub-${grubver}.tar.xz 2>/dev/null || true
+	$(RM) -r build
 
-install-module: grub-${grubver}/build${platform}/hackbgrt.mod
-	mkdir -p ${DESTDIR}/usr/lib/grub/${platform}-efi
-	cp grub-${grubver}/build${platform}/hackbgrt.mod ${DESTDIR}/usr/lib/grub/${platform}-efi/
-install-lst: grub-${grubver}/build${platform}/moddep.lst grub-${grubver}/build${platform}/command.lst
-	mkdir -p ${DESTDIR}/usr/share/hackbgrt/${platform}
-	echo "$$(grep ^hackbgrt: grub-${grubver}/build${platform}/moddep.lst)" > ${DESTDIR}/usr/share/hackbgrt/${platform}/moddep.lst
-	echo "$$(grep hackbgrt: grub-${grubver}/build${platform}/command.lst)" > ${DESTDIR}/usr/share/hackbgrt/${platform}/command.lst
-install-grub-hackbgrt-conf: src/01_hackbgrt
-	mkdir -p ${DESTDIR}/etc/grub.d
-	cp src/01_hackbgrt ${DESTDIR}/etc/grub.d/
-install-grub: ${DESTDIR}/usr/share/hackbgrt/${platform}/moddep.lst ${DESTDIR}/usr/share/hackbgrt/${platform}/command.lst
-	mkdir -p ${DESTDIR}/usr/lib/grub/${platform}-efi
-	grep -q hackbgrt: ${DESTDIR}/usr/lib/grub/${platform}-efi/moddep.lst || cat ${DESTDIR}/usr/share/hackbgrt/${platform}/moddep.lst >> ${DESTDIR}/usr/lib/grub/${platform}-efi/moddep.lst
-	grep -q hackbgrt: ${DESTDIR}/usr/lib/grub/${platform}-efi/command.lst || cat ${DESTDIR}/usr/share/hackbgrt/${platform}/command.lst >> ${DESTDIR}/usr/lib/grub/${platform}-efi/command.lst
-	update-grub || true
-install: install-module install-lst install-grub-hackbgrt-conf install-grub
+install-module: $(core)/hackbgrt.mod
+	install -Dm644 "$<" "$(moddir)/hackbgrt.mod"
+
+install-lst: $(core)/moddep.lst $(core)/command.lst
+	install -d "$(listdir)"
+	grep '^hackbgrt:' "$(core)/moddep.lst" > "$(listdir)/moddep.lst"
+	grep -E '^\*?hackbgrt:' "$(core)/command.lst" > "$(listdir)/command.lst"
+
+install-grub-hackbgrt-conf:
+	install -Dm755 src/01_hackbgrt "$(DESTDIR)/etc/grub.d/01_hackbgrt"
+
+install-grub: install-lst install-module install-grub-hackbgrt-conf
+	@set -e; for f in command.lst moddep.lst; do \
+	  touch "$(moddir)/$$f"; \
+	  sed -i -E '/^\*?hackbgrt:/d' "$(moddir)/$$f"; \
+	  cat "$(listdir)/$$f" >> "$(moddir)/$$f"; \
+	done
+	@if test -z "$(DESTDIR)" && command -v update-grub >/dev/null; then update-grub; fi
+
+install: install-grub
 
 uninstall-module:
-	rm -f ${DESTDIR}/usr/lib/grub/${platform}-efi/hackbgrt.mod 2>/dev/null || true
+	$(RM) "$(moddir)/hackbgrt.mod"
 uninstall-lst:
-	sed -ri '/hackbgrt:/d' ${DESTDIR}/usr/lib/grub/${platform}-efi/moddep.lst 2>/dev/null || true
-	sed -ri '/hackbgrt:/d' ${DESTDIR}/usr/lib/grub/${platform}-efi/command.lst 2>/dev/null || true
-uninstall-grub-hackbgrt-conf: ${DESTDIR}/etc/grub.d/01_hackbgrt
-	rm -f ${DESTDIR}/etc/grub.d/01_hackbgrt 2>/dev/null || true
-uninstall-grub:
-	update-grub || true
-uninstall: uninstall-module uninstall-lst uninstall-grub-hackbgrt-conf uninstall-grub
+	@set -e; for f in command.lst moddep.lst; do \
+	  if test -f "$(moddir)/$$f"; then sed -i -E '/^\*?hackbgrt:/d' "$(moddir)/$$f"; fi; \
+	  $(RM) "$(listdir)/$$f"; \
+	done
+uninstall-grub-hackbgrt-conf:
+	$(RM) "$(DESTDIR)/etc/grub.d/01_hackbgrt"
+uninstall-grub: uninstall-module uninstall-lst uninstall-grub-hackbgrt-conf
+	@if test -z "$(DESTDIR)" && command -v update-grub >/dev/null; then update-grub; fi
+uninstall: uninstall-grub

@@ -1,13 +1,13 @@
 #!/bin/sh
 set -e
-export TEXTDOMAIN=grub
-export TEXTDOMAINDIR="${datarootdir}/locale"
 . "$pkgdatadir/grub-mkconfig_lib"
-if [ -d /boot/efi ] && [ -e /sys/firmware/efi/efivars ]; then
-  _GRUB_ESP_STRING="($(${grub_probe} --target=hints_string /boot/efi|tr ' ' '\n'|grep hint-efi|cut -d= -f2))"
+if [ -d /boot/efi ] && [ -d /sys/firmware/efi/efivars ]; then
+  esp=$("$grub_probe" --target=drive /boot/efi)
   echo "Adding hackbgrt..." >&2
-  cat << EOF
-insmod hackbgrt
-hackbgrt ${_GRUB_ESP_STRING} image=keep
-EOF
+  cat << EOF_GRUB
+if [ "\$grub_platform" = efi ]; then
+  insmod hackbgrt
+  hackbgrt ${esp} image=keep
+fi
+EOF_GRUB
 fi

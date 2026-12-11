@@ -1,0 +1,9 @@
+AutoGen definitions Makefile.tpl;
+
+module = {
+    name = hackbgrt;
+    common = contrib/hackbgrt/hackbgrt.c;
+    common = contrib/hackbgrt/config.c;
+    enable = i386_efi;
+    enable = x86_64_efi;
+};

@@ -1,0 +1,58 @@
+#!/bin/sh
+set -e
+
+# This replaces the Windows EFI entries from 30_os-prober. Run os-prober
+# independently so GRUB_DISABLE_OS_PROBER=true can disable the stock generator.
+command -v os-prober >/dev/null 2>&1 || exit 0
+
+# shellcheck source=/usr/share/grub/grub-mkconfig_lib
+. "${pkgdatadir:-/usr/share/grub}/grub-mkconfig_lib"
+
+# Export GRUB_HACKBGRT_LOGO from /etc/default/grub.d/sherpya.cfg.
+# The path is relative to the root of the Windows EFI System Partition.
+logo=$(printf '%s' "${GRUB_HACKBGRT_LOGO:-/EFI/grub/lenovo.bmp}" | grub_quote)
+systems=$(os-prober)
+seen=
+while IFS=: read -r location name label boot; do
+    # Debian's EFI probe appends a counter to the label for additional ESPs.
+    case "$boot:$label:$location" in
+        efi:Windows*:/dev/*@/*) ;;
+        *) continue ;;
+    esac
+
+    device=${location%@*}
+    loader=${location#*@}
+    if [ -n "${GRUB_OS_PROBER_SKIP_LIST:-}" ] &&
+        uuid=$("$grub_probe" --device "$device" --target=fs_uuid) &&
+        printf '%s\n' "$GRUB_OS_PROBER_SKIP_LIST" | tr '[:space:],;' '\n' |
+            grep -Fxiq -- "$uuid@$loader"; then
+        continue
+    fi
+    id=$(grub_get_device_id "$device")
+    case " $seen " in
+        *" $id "*) continue ;;
+    esac
+    seen="$seen $id"
+
+    printf 'Found %s on %s (HackBGRT)\n' "$name" "$location" >&2
+    title=$(printf '%s (on %s)' "${name:-Windows Boot Manager}" "$device" | grub_quote)
+    access=$(prepare_grub_to_access_device "$device")
+    cat <<EOF
+if [ "\$grub_platform" = efi ]; then
+menuentry '$title' --class windows --class os \$menuentry_id_option 'osprober-efi-$(printf '%s' "$id" | grub_quote)' {
+EOF
+    save_default_entry | grub_add_tab
+    printf '%s\n' "$access" | grub_add_tab
+    cat <<EOF
+	if [ -f '$logo' ]; then
+		if insmod hackbgrt; then
+			hackbgrt (\$root) image='$logo'
+		fi
+	fi
+	chainloader '$(printf '%s' "$loader" | grub_quote)'
+}
+fi
+EOF
+done <<EOF
+$systems
+EOF

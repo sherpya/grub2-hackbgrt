@@ -1,18 +1,15 @@
-# vim: set syn=sh et sw=2 sts=2 ts=2:
-
 post_install() {
-  for _arch in x86_64 i386; do
-    [ -d usr/lib/grub/${_arch}-efi ] && [ -d usr/share/grub2-hackbgrt/${_arch} ] || continue
-    if ! grep -q hackbgrt: usr/lib/grub/${_arch}-efi/moddep.lst; then
-      echo "adding hackbgrt to usr/lib/grub/${_arch}-efi/moddep.lst"
-      cat usr/share/grub2-hackbgrt/${_arch}/moddep.lst >> usr/lib/grub/${_arch}-efi/moddep.lst
-    fi
-    if ! grep -q hackbgrt: usr/lib/grub/${_arch}-efi/command.lst; then
-      echo "adding hackbgrt to usr/lib/grub/${_arch}-efi/command.lst"
-      cat usr/share/grub2-hackbgrt/${_arch}/command.lst >> usr/lib/grub/${_arch}-efi/command.lst
-    fi
+  for arch in x86_64 i386; do
+    sharedir="usr/share/hackbgrt/$arch"
+    moddir="usr/lib/grub/$arch-efi"
+    [ -d "$sharedir" ] && [ -d "$moddir" ] || continue
+    for f in command.lst moddep.lst; do
+      [ -f "$moddir/$f" ] || continue
+      sed -i -E '/^\*?hackbgrt:/d' "$moddir/$f"
+      cat "$sharedir/$f" >> "$moddir/$f"
+    done
   done
-  ./usr/bin/update-grub
+  if command -v update-grub >/dev/null; then update-grub; fi
 }
 
 post_upgrade() {
@@ -20,11 +17,11 @@ post_upgrade() {
 }
 
 post_remove() {
-  for _arch in x86_64 i386; do
-    [ -d usr/lib/grub/${_arch}-efi ] || continue
-    for f in moddep.lst command.lst; do
-      sed -ri '/hackbgrt:/d' usr/lib/grub/${_arch}-efi/\$f
+  for arch in x86_64 i386; do
+    for f in command.lst moddep.lst; do
+      list="usr/lib/grub/$arch-efi/$f"
+      if [ -f "$list" ]; then sed -i -E '/^\*?hackbgrt:/d' "$list"; fi
     done
   done
-  ./usr/bin/update-grub
+  if command -v update-grub >/dev/null; then update-grub; fi
 }

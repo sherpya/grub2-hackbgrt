@@ -1,525 +1,332 @@
-#include <grub/acpi.h>
-#include <grub/charset.h>
+#include <grub/command.h>
 #include <grub/dl.h>
-#include <grub/efi/api.h>
-#include <grub/efi/disk.h>
 #include <grub/efi/efi.h>
 #include <grub/efi/graphics_output.h>
-#include <grub/err.h>
-#include <grub/extcmd.h>
 #include <grub/file.h>
 #include <grub/i18n.h>
 #include <grub/misc.h>
 #include <grub/mm.h>
-#include <grub/types.h>
+#include <grub/safemath.h>
 #include <grub/video.h>
 #include "config.h"
 #include "types.h"
 
 GRUB_MOD_LICENSE ("GPLv3+");
 
+static grub_guid_t acpi20_guid = GRUB_EFI_ACPI_20_TABLE_GUID;
 
-static grub_err_t
-grub_video_gop_fill_mode_info (unsigned mode,
-			       struct grub_efi_gop_mode_info* in,
-			       struct grub_video_mode_info* out)
+/* The published tables and image must outlive the module. Only reclaim our
+   previous allocations after successfully switching away from that RSDP. */
+static struct grub_acpi_rsdp_v20 *published_rsdp;
+static struct xsdt *published_xsdt;
+static struct grub_acpi_bgrt *published_bgrt;
+static struct bitmap_header *published_image;
+
+static void *
+efi_alloc (grub_efi_memory_type_t type, grub_size_t size)
 {
-  out->mode_number = mode;
-  out->number_of_colors = 256;
-  out->width = in->width;
-  out->height = in->height;
-  out->mode_type = GRUB_VIDEO_MODE_TYPE_RGB;
-  out->bytes_per_pixel = sizeof (struct grub_efi_gop_blt_pixel);
-  out->bpp = out->bytes_per_pixel << 3;
-  out->pitch = in->width * out->bytes_per_pixel;
-  out->red_mask_size = 8;
-  out->red_field_pos = 16;
-  out->green_mask_size = 8;
-  out->green_field_pos = 8;
-  out->blue_mask_size = 8;
-  out->blue_field_pos = 0;
-  out->reserved_mask_size = 8;
-  out->reserved_field_pos = 24;
-  out->blit_format = GRUB_VIDEO_BLIT_FORMAT_BGRA_8888;
-  out->mode_type |= (GRUB_VIDEO_MODE_TYPE_DOUBLE_BUFFERED | GRUB_VIDEO_MODE_TYPE_UPDATING_SWAP);
-  return GRUB_ERR_NONE;
+  void *p;
+  if (grub_efi_system_table->boot_services->allocate_pool (type, size, &p) != GRUB_EFI_SUCCESS)
+    {
+      grub_error (GRUB_ERR_OUT_OF_MEMORY, "cannot allocate EFI memory for boot logo");
+      return NULL;
+    }
+  return p;
 }
 
-static int
-grub_video_gop_iterate (struct grub_efi_gop* gop,
-                        int (*hook) (const struct grub_video_mode_info* info, void* hook_arg),
-                        void* hook_arg)
+static void
+efi_free (void *p)
 {
-  for (unsigned mode = 0; mode < gop->mode->max_mode; mode++)
-  {
-    grub_efi_uintn_t size;
-    grub_efi_status_t status;
-    struct grub_efi_gop_mode_info* info = NULL;
-    grub_err_t err;
-    struct grub_video_mode_info mode_info;
-    status = efi_call_4 (gop->query_mode, gop, mode, &size, &info);
-    if (status)
-    {
-      info = 0;
-      continue;
-    }
-    err = grub_video_gop_fill_mode_info (mode, info, &mode_info);
-    if (err)
-    {
-      grub_errno = GRUB_ERR_NONE;
-      continue;
-    }
-    if (hook (&mode_info, hook_arg))
-      return 1;
-  }
-  return 0;
+  if (p)
+    grub_efi_system_table->boot_services->free_pool (p);
 }
 
-static int
-check_protocol_hook (const struct grub_video_mode_info* info __attribute__ ((unused)),
-                     void* hook_arg)
+static grub_uint32_t
+bitmap_height (const struct bitmap_header *bmp)
 {
-  int* have_usable_mode = hook_arg;
-  *have_usable_mode = 1;
-  return 1;
+  return bmp->height < 0 ? -(grub_int64_t) bmp->height : bmp->height;
 }
 
-/**
- * Get the GOP (Graphics Output Protocol) pointer.
- */
-static struct grub_efi_gop*
-get_gop(void)
+static struct bitmap_header *
+load_bmp (const char *path)
 {
-  static grub_efi_guid_t graphics_output_guid = GRUB_EFI_GOP_GUID;
-  static grub_efi_handle_t gop_handle;
-  static struct grub_efi_gop* gop;
+  struct bitmap_header hdr, *bmp = NULL;
+  grub_file_t file = grub_file_open (path, GRUB_FILE_TYPE_PIXMAP);
+  grub_uint32_t stride, pixels, end;
+  if (!file)
+    return NULL;
 
-  grub_efi_handle_t* handles;
-  grub_efi_uintn_t num_handles, i;
-  int have_usable_mode = 0;
-  handles = grub_efi_locate_handle (GRUB_EFI_BY_PROTOCOL, &graphics_output_guid, NULL, &num_handles);
-  if (!handles || num_handles == 0)
-    return gop;
-  for (i = 0; i < num_handles; i++)
-  {
-    gop_handle = handles[i];
-    gop = grub_efi_open_protocol (gop_handle, &graphics_output_guid, GRUB_EFI_OPEN_PROTOCOL_GET_PROTOCOL);
-    grub_video_gop_iterate (gop, check_protocol_hook, &have_usable_mode);
-    if (have_usable_mode)
+  if (grub_file_read (file, &hdr, sizeof (hdr)) != sizeof (hdr) ||
+      grub_memcmp (&hdr.signature, "BM", 2) || hdr.pixel_data_offset != sizeof (hdr) ||
+      hdr.dib_header_size != 40 || hdr.planes != 1 || hdr.bpp != 24 || hdr.compression ||
+      hdr.width <= 0 || !hdr.height || hdr.palette_colors || hdr.important_colors ||
+      grub_mul (hdr.width, 3U, &stride) || grub_add (stride, 3U, &stride) ||
+      grub_mul (stride & ~3U, bitmap_height (&hdr), &pixels) ||
+      grub_add (sizeof (hdr), pixels, &end) || end > hdr.size ||
+      (hdr.data_size && hdr.data_size != pixels) || hdr.size > grub_file_size (file) ||
+      hdr.size - sizeof (hdr) > GRUB_SSIZE_MAX)
     {
-      grub_free (handles);
-      return gop;
+      grub_error (GRUB_ERR_BAD_FILE_TYPE, "invalid 24-bit BMP '%s'", path);
+      goto out;
     }
-  }
-  gop = 0;
-  gop_handle = 0;
-  return gop;
-}
-
-/**
- * Create a new XSDT with the given number of entries.
- *
- * @param xsdt0 The old XSDT.
- * @param entries The number of SDT entries.
- * @return Pointer to a new XSDT.
- */
-static struct grub_acpi_table_header*
-create_xsdt(struct grub_acpi_table_header* xsdt0, grub_efi_uintn_t entries)
-{
-  struct grub_acpi_table_header* xsdt = 0;
-
-  grub_efi_uint32_t xsdt_len = sizeof (struct grub_acpi_table_header) + entries * sizeof (grub_efi_uint64_t);
-  grub_efi_status_t status = efi_call_3 (grub_efi_system_table->boot_services->allocate_pool, GRUB_EFI_ACPI_RECLAIM_MEMORY, xsdt_len, (void**) &xsdt);
-  if (status)
-  {
-    grub_printf("HackBGRT: Failed to allocate memory for XSDT.\n");
-    return 0;
-  }
-  grub_memset(xsdt, 0, xsdt_len);
-  grub_memcpy(xsdt, xsdt0, grub_min(xsdt0->length, xsdt_len));
-  xsdt->length = xsdt_len;
-  xsdt->checksum = 0;
-  return xsdt;
-}
-
-#define OEMID_TO_CHAR_LIST(oemid) oemid[0], oemid[1], oemid[2], oemid[3], oemid[4], oemid[5]
-#define ACPI_TABLE_TO_CHAR_LIST(sign) sign[0], sign[1], sign[2], sign[3]
-
-/**
- * Update the ACPI tables as needed for the desired BGRT change.
- *
- * If action is REMOVE, all BGRT entries will be removed.
- * If action is KEEP, the first BGRT entry will be returned.
- * If action is REPLACE, the given BGRT entry will be stored in each XSDT.
- *
- * @param action The intended action.
- * @param bgrt The BGRT, if action is REPLACE.
- * @return Pointer to the BGRT, or 0 if not found (or destroyed).
- */
-static grub_acpi_bgrt_t
-handle_acpi_tables(enum hackbgrt_action action, grub_acpi_bgrt_t bgrt)
-{
-  static grub_efi_packed_guid_t acpi20_guid = GRUB_EFI_ACPI_20_TABLE_GUID;
-  struct grub_acpi_rsdp_v20* rsdp;
-  struct grub_acpi_table_header* xsdt;
-
-  for (unsigned i = 0; i < grub_efi_system_table->num_table_entries; i++)
-  {
-    grub_efi_packed_guid_t *guid = &grub_efi_system_table->configuration_table[i].vendor_guid;
-    if (grub_memcmp (guid, &acpi20_guid, sizeof (grub_efi_packed_guid_t)) != 0)
-      continue;
-    // read RSDP version 2.0 https://wiki.osdev.org/RSDP
-    rsdp = (struct grub_acpi_rsdp_v20*) grub_efi_system_table->configuration_table[i].vendor_table;
-    if (grub_memcmp (rsdp->rsdpv1.signature, GRUB_RSDP_SIGNATURE, GRUB_RSDP_SIGNATURE_SIZE) != 0 || rsdp->rsdpv1.revision < 2 || !verify_acpi_rsdp2_checksums (rsdp))
-      continue;
-    grub_dprintf ("hackbgrt", "RSDP: revision = %d, OEM ID = %c%c%c%c%c%c\n", rsdp->rsdpv1.revision, OEMID_TO_CHAR_LIST (rsdp->rsdpv1.oemid));
-    // Read XSDT https://wiki.osdev.org/XSDT
-    xsdt = (struct grub_acpi_table_header*) (grub_efi_uintn_t) rsdp->xsdt_addr;
-    if (!xsdt)
+  bmp = efi_alloc (GRUB_EFI_BOOT_SERVICES_DATA, hdr.size);
+  if (bmp)
     {
-      grub_dprintf ("hackbgrt", "* XSDT: missing\n");
-      continue;
-    }
-    if (grub_memcmp(xsdt->signature, "XSDT", 4) != 0)
-    {
-      grub_dprintf ("hackbgrt", "* XSDT: bad signature\n");
-      continue;
-    }
-    if (action == HACKBGRT_KEEP && !verify_acpi_sdt_checksum (xsdt))
-    {
-      grub_dprintf ("hackbgrt", "* XSDT: bad checksum\n");
-      continue;
-    }
-    grub_efi_uint64_t* entry_arr = (grub_efi_uint64_t*) &xsdt[1];
-    grub_efi_uint32_t entry_arr_length = (xsdt->length - sizeof (*xsdt)) / sizeof (grub_efi_uint64_t);
-    grub_dprintf ("hackbgrt", "* XSDT: OEM ID = %c%c%c%c%c%c, entry count = %d\n", OEMID_TO_CHAR_LIST (xsdt->oemid), entry_arr_length);
-    unsigned bgrt_count = 0;
-    for (unsigned j = 0; j < entry_arr_length; j++)
-    {
-      struct grub_acpi_table_header* entry = (struct grub_acpi_table_header*) ((grub_efi_uintn_t) entry_arr[j]);
-      if (grub_memcmp(entry->signature, "BGRT", 4) != 0)
-        continue;
-      grub_dprintf ("hackbgrt", " - ACPI table: %c%c%c%c, revision = %d, OEM ID = %c%c%c%c%c%c\n", ACPI_TABLE_TO_CHAR_LIST (entry->signature), entry->revision, OEMID_TO_CHAR_LIST (entry->oemid));
-      switch (action)
-      {
-        case HACKBGRT_KEEP:
-          if (!bgrt)
-          {
-            grub_dprintf ("hackbgrt", " -> Returning first BGRT.\n");
-            bgrt = (grub_acpi_bgrt_t) entry;
-          }
-          break;
-        case HACKBGRT_REMOVE:
-          grub_dprintf ("hackbgrt", " -> Deleting BGRT (entry %d).\n", j);
-          for (unsigned k = j + 1; k < entry_arr_length; k++)
-            entry_arr[k - 1] = entry_arr[k];
-          entry_arr_length--;
-          entry_arr[entry_arr_length] = 0;
-          xsdt->length -= sizeof (entry_arr[0]);
-          j--;
-          break;
-        case HACKBGRT_REPLACE:
-          grub_dprintf ("hackbgrt", " -> Replacing BGRT (entry %d).\n", j);
-          entry_arr[j] = (grub_efi_uintn_t) bgrt;
-      }
-      bgrt_count += 1;
-    }
-    if (!bgrt_count && action == HACKBGRT_REPLACE && bgrt)
-    {
-      grub_dprintf ("hackbgrt", " - Adding missing BGRT.\n");
-      xsdt = create_xsdt(xsdt, entry_arr_length + 1);
-      entry_arr = (grub_efi_uint64_t*) &xsdt[1];
-      entry_arr[entry_arr_length++] = (grub_efi_uintn_t) bgrt;
-      rsdp->xsdt_addr = (grub_efi_uintn_t) xsdt;
-      set_acpi_rsdp2_checksums(rsdp);
-    }
-    set_acpi_sdt_checksum(xsdt);
-  }
-  return bgrt;
-}
-
-/**
- * Load a bitmap or generate a black one.
- *
- * @param path The bitmap path; NULL for a black bitmap.
- * @return The loaded bitmap, or 0 if not available.
- */
-static bitmap_t load_bmp(const char* path)
-{
-  bitmap_t bmp = 0;
-  grub_efi_status_t status;
-  grub_file_t file;
-
-  if (!path)
-  {
-    grub_uint32_t bitmap_size = get_bitmap_total_size (1, 1);
-    status = efi_call_3 (grub_efi_system_table->boot_services->allocate_pool, GRUB_EFI_BOOT_SERVICES_DATA, bitmap_size, (void**) &bmp);
-    if (status)
-    {
-      grub_error(GRUB_ERR_READ_ERROR, "HackBGRT: Failed to allocate a blank BMP!\n");
-      grub_efi_system_table->boot_services->stall(1000000); // 1 sec pause
-    }
-    else
-    {
-      grub_memcpy(&bmp->header.signature, BMP_MAGIC, BMP_MAGIC_SIZE);
-      bmp->header.size = bitmap_size;
-      bmp->header.unused = 0;
-      bmp->header.pixel_data_offset = BMP_PIXEL_DATA_OFFSET;
-      bmp->header.dib_header_size = BMP_DIB_HEADER_SIZE;
-      bmp->header.width = 1;
-      bmp->header.height = 1;
-      bmp->header.planes = 1;
-      bmp->header.bpp = BMP_888_BPP;
-      bmp->header.compression = BMP_NO_COMPRESSION;
-      bmp->header.data_size = get_bitmap_pixels_size (1, 1);
-      bmp->header.ppm_horiz = BMP_72_DPI;
-      bmp->header.ppm_vert = BMP_72_DPI;
-      bmp->header.palette_colors = BMP_NO_PALETTE;
-      bmp->header.important_colors = BMP_NO_PALETTE;
-      grub_memcpy(bmp->pixels,
-          "\x00\x00\x00" // 1 black pixel (RGB 888)
-          "\x00", // DWORD row padding
-          4
-      );
-    }
-  }
-  else
-  {
-    grub_dprintf ("hackbgrt", "HackBGRT: Loading %s.\n", path);
-    file = grub_file_open(path, GRUB_FILE_TYPE_PIXMAP);
-    if (!file)
-    {
-      grub_error(GRUB_ERR_READ_ERROR, "HackBGRT: Failed to load BMP (%s)!\n", path);
-      grub_efi_system_table->boot_services->stall(1000000); // 1 sec pause
-    }
-    else
-    {
-      struct bitmap_header header;
-      grub_dprintf ("hackbgrt", "file %s opened\n", path);
-      if (grub_file_read (file, &header, sizeof (header)) != sizeof (header))
-      {
-        grub_file_close(file);
-        grub_error(GRUB_ERR_READ_ERROR, "HackBGRT: Failed to load BMP (%s)!\n", path);
-        grub_efi_system_table->boot_services->stall(1000000); // 1 sec pause
-      }
-      else
-      {
-        grub_dprintf ("hackbgrt", "header of %s read\n", path);
-        grub_dprintf ("hackbgrt", "signature %s, pixel_data_offset=%d, dib_header_size=%d, planes=%d, bpp=%d, compression=%d, palette_colors=%d, important_colors=%d\n",
-                grub_memcmp(&header.signature, BMP_MAGIC, BMP_MAGIC_SIZE) == 0 ? "ok" : "ko",
-                header.pixel_data_offset,
-                header.dib_header_size,
-                header.planes,
-                header.bpp,
-                header.compression,
-                header.palette_colors,
-                header.important_colors
-                );
-        if (grub_memcmp(&header.signature, BMP_MAGIC, BMP_MAGIC_SIZE) != 0
-            || header.pixel_data_offset != BMP_PIXEL_DATA_OFFSET
-            || header.dib_header_size != BMP_DIB_HEADER_SIZE
-            || header.planes != 1
-            || header.bpp != BMP_888_BPP
-            || header.compression != BMP_NO_COMPRESSION
-            || header.palette_colors != BMP_NO_PALETTE
-            || header.important_colors != BMP_NO_PALETTE)
+      *bmp = hdr;
+      grub_size_t rest = hdr.size - sizeof (hdr);
+      if (grub_file_read (file, bmp + 1, rest) != (grub_ssize_t) rest)
         {
-          grub_file_close(file);
-          grub_error(GRUB_ERR_READ_ERROR, "HackBGRT: Failed to load BMP, not supported format (%s)!\n", path);
-          grub_efi_system_table->boot_services->stall(1000000); // 1 sec pause
+          grub_error (GRUB_ERR_READ_ERROR, "incomplete BMP '%s'", path);
+          efi_free (bmp);
+          bmp = NULL;
         }
-        else
-        {
-          grub_dprintf ("hackbgrt", "header of %s OK (bitmap size = %d)\n", path, header.size);
-          status = efi_call_3 (grub_efi_system_table->boot_services->allocate_pool, GRUB_EFI_BOOT_SERVICES_DATA, header.size, (void**) &bmp);
-          if (status)
-          {
-            grub_file_close(file);
-            grub_error(GRUB_ERR_READ_ERROR, "HackBGRT: Failed to allocate memory for BMP!\n");
-            grub_efi_system_table->boot_services->stall(1000000); // 1 sec pause
-          }
-          else
-          {
-            grub_dprintf ("hackbgrt", "EFI memory allocated for bitmap\n");
-            grub_memcpy(&bmp->header, &header, sizeof (header));
-            grub_dprintf ("hackbgrt", "EFI bitmap header copied\n");
-            grub_uint32_t pixels_size = header.data_size;
-            if (grub_file_read (file, &bmp->pixels, pixels_size) != pixels_size)
-            {
-              grub_file_close(file);
-              grub_error(GRUB_ERR_READ_ERROR, "HackBGRT: Failed to load BMP (%s)!\n", path);
-              grub_efi_system_table->boot_services->stall(1000000); // 1 sec pause
-            }
-            else
-            {
-              grub_dprintf ("hackbgrt", "EFI bitmap pixels (%d) copied\n", pixels_size);
-              grub_file_close(file);
-            }
-          }
-        }
-      }
     }
-  }
-  grub_print_error ();
-  grub_dprintf ("hackbgrt", "EFI bitmap = %p\n", bmp);
+out:
+  grub_file_close (file);
   return bmp;
 }
 
-/**
- * Select the correct coordinate (manual, automatic, native)
- *
- * @param value The configured coordinate value; has special values for automatic and native.
- * @param automatic The automatically calculated alternative.
- * @param native The original coordinate.
- * @see enum hackbgrt_coordinate
- */
-static int select_coordinate(int value, int automatic, int native) {
-  if (value == HACKBGRT_COORD_AUTO)
-    return automatic;
-  else if (value == HACKBGRT_COORD_KEEP)
+static void *
+physical_ptr (grub_uint64_t address)
+{
+  grub_addr_t ptr;
+  return grub_cast (address, &ptr) ? NULL : (void *) ptr;
+}
+
+static int
+is_bgrt (grub_uint64_t address)
+{
+  struct grub_acpi_table_header *hdr = physical_ptr (address);
+  return hdr && grub_memcmp (hdr->signature, "BGRT", 4) == 0;
+}
+
+static grub_uint32_t
+coordinate (int value, grub_int64_t automatic, grub_uint32_t native)
+{
+  if (value == HACKBGRT_COORD_KEEP)
     return native;
+  if (value == HACKBGRT_COORD_AUTO)
+    return grub_min (grub_max (automatic, 0), GRUB_UINT_MAX);
   return value;
 }
 
-/**
- * The main logic for BGRT modification.
- *
- * @param config The hack BGRT config.
- */
-static void
-hack_bgrt(hackbgrt_config_t config)
+static int
+get_screen_size (grub_uint32_t *width, grub_uint32_t *height)
 {
-  // REMOVE: simply delete all BGRT entries.
-  if (config->action == HACKBGRT_REMOVE)
-  {
-    grub_dprintf ("hackbgrt", "Remove old BGRT.\n");
-    handle_acpi_tables(HACKBGRT_REMOVE, 0);
-    return;
-  }
-  grub_dprintf ("hackbgrt", "Get old BGRT.\n");
-  grub_acpi_bgrt_t bgrt = handle_acpi_tables(HACKBGRT_KEEP, 0);
-  bitmap_t old_bmp = 0;
-  int old_x = 0, old_y = 0;
-  if (bgrt && verify_acpi_sdt_checksum(bgrt) == 0)
-  {
-    grub_dprintf ("hackbgrt", "Get old Bitmap and position.\n");
-    old_bmp = (bitmap_t) bgrt->image_address;
-    old_x = bgrt->image_offset_x;
-    old_y = bgrt->image_offset_y;
-  }
-  // Missing BGRT?
-  if (!bgrt)
-  {
-    // Keep missing = do nothing.
-    if (config->action == HACKBGRT_KEEP)
-      return;
-    grub_dprintf ("hackbgrt", "Allocate new BGRT because there was no old one.\n");
-    grub_efi_status_t status = efi_call_3 (grub_efi_system_table->boot_services->allocate_pool, GRUB_EFI_ACPI_RECLAIM_MEMORY, sizeof (*bgrt), (void**) &bgrt);
-    if (status)
+  static grub_guid_t gop_guid = GRUB_EFI_GOP_GUID;
+  struct grub_efi_gop *gop;
+  struct grub_video_mode_info mode;
+
+  /* The firmware console can still report its initial mode after gfxterm
+     has selected a different framebuffer on another GOP handle. */
+  if (grub_video_get_driver_id () != GRUB_VIDEO_DRIVER_NONE)
     {
-      grub_error(GRUB_ERR_READ_ERROR, "HackBGRT: Failed to allocate memory for BGRT.\n");
-      return;
+      if (grub_video_get_info (&mode) == GRUB_ERR_NONE
+          && !(mode.mode_type & GRUB_VIDEO_MODE_TYPE_PURE_TEXT)
+          && mode.width && mode.height)
+        {
+          *width = mode.width;
+          *height = mode.height;
+          return 1;
+        }
+      grub_errno = GRUB_ERR_NONE;
     }
-  }
-  grub_dprintf ("hackbgrt", "Clear BGRT, fill new values.\n");
-  grub_memcpy(bgrt->header.signature, BGRT_MAGIC, BGRT_MAGIC_SIZE);
-  bgrt->header.length = BGRT_HEADER_SIZE;
-  bgrt->header.revision = 0;
-  grub_memcpy(bgrt->header.oemid, "GRUB_2", 6);
-  grub_memcpy(bgrt->header.oemtable, "HackBGRT", 8);
-  bgrt->header.oemrev = 1;
-  grub_memcpy(bgrt->header.creator_id, "ACPI", 4);
-  bgrt->header.creator_rev = 20201214; // 2020-12-14
-  bgrt->version = BGRT_VERSION;
-  bgrt->status = BGRT_STATUS_VALID;
-  bgrt->image_type = BGRT_IMAGE_TYPE_BMP;
-  set_acpi_sdt_checksum(bgrt);
-  grub_dprintf ("hackbgrt", "Get the bitmap.\n");
-  bitmap_t new_bmp = old_bmp;
-  if (config->action == HACKBGRT_REPLACE)
-  {
-    grub_dprintf ("hackbgrt", "Load BMP %s.\n", config->image_path);
-    new_bmp = load_bmp(config->image_path);
-  }
-  if (!new_bmp)
-  {
-    grub_dprintf ("hackbgrt", "No bitmap, no need for BGRT.\n");
-    handle_acpi_tables(HACKBGRT_REMOVE, 0);
-    return;
-  }
-  grub_dprintf ("hackbgrt", "Address new bitmap into BGRT structure.\n");
-  bgrt->image_address = (grub_uint64_t) new_bmp;
-  // Calculate the automatically centered position for the image.
-  int auto_x = 0, auto_y = 0;
-  struct grub_efi_gop* gop = get_gop();
-  if (gop)
-  {
-    grub_dprintf ("hackbgrt", "Compute new bitmap position using GOP info.\n");
-    auto_x = grub_max(0, ((int) gop->mode->info->width - (int) new_bmp->header.width) / 2);
-    auto_y = grub_max(0, ((int) gop->mode->info->height * 2/3 - (int) new_bmp->header.height) / 2);
-  }
-  else if (old_bmp)
-  {
-    grub_dprintf ("hackbgrt", "Compute new bitmap position using old bitmap info.\n");
-    auto_x = grub_max(0, old_x + ((int) old_bmp->header.width - (int) new_bmp->header.width) / 2);
-    auto_y = grub_max(0, old_y + ((int) old_bmp->header.height - (int) new_bmp->header.height) / 2);
-  }
-  grub_dprintf ("hackbgrt", "Set the bitmap position (manual, automatic, original) into BGRT structure.\n");
-  bgrt->image_offset_x = select_coordinate(config->image_x, auto_x, old_x);
-  bgrt->image_offset_y = select_coordinate(config->image_y, auto_y, old_y);
-  set_acpi_sdt_checksum(bgrt);
-  grub_dprintf ("hackbgrt", "Store this BGRT (%d x %d).\n", (int) bgrt->image_offset_x, (int) bgrt->image_offset_y);
-  handle_acpi_tables(HACKBGRT_REPLACE, bgrt);
+
+  gop = grub_efi_open_protocol (grub_efi_system_table->console_out_handler,
+                                &gop_guid, GRUB_EFI_OPEN_PROTOCOL_GET_PROTOCOL);
+  if (!gop || !gop->mode || !gop->mode->info)
+    gop = grub_efi_locate_protocol (&gop_guid, NULL);
+  if (!gop || !gop->mode || !gop->mode->info)
+    return 0;
+  *width = gop->mode->info->width;
+  *height = gop->mode->info->height;
+  return *width && *height;
+}
+
+static void
+set_position (struct grub_acpi_bgrt *table, const struct hackbgrt_config *config,
+              const struct bitmap_header *bmp, const struct grub_acpi_bgrt *old)
+{
+  grub_int64_t x = 0, y = 0;
+  grub_uint32_t old_x = old ? old->image_offset_x : 0, old_y = old ? old->image_offset_y : 0;
+  if (config->x == HACKBGRT_COORD_AUTO || config->y == HACKBGRT_COORD_AUTO)
+    {
+      grub_uint32_t width, height;
+      if (get_screen_size (&width, &height))
+        {
+          /* Match HackBGRT's placement around the upper third of the screen. */
+          x = ((grub_int64_t) width - bmp->width) / 2;
+          grub_uint32_t area = grub_divmod64 ((grub_uint64_t) height * 2, 3, NULL);
+          y = ((grub_int64_t) area - bitmap_height (bmp)) / 2;
+        }
+      else if (old)
+        {
+          struct bitmap_header *native = physical_ptr (old->image_address);
+          if (native)
+            {
+              x = old_x + ((grub_int64_t) native->width - bmp->width) / 2;
+              y = old_y + ((grub_int64_t) bitmap_height (native) - bitmap_height (bmp)) / 2;
+            }
+        }
+    }
+  table->image_offset_x = coordinate (config->x, x, old_x);
+  table->image_offset_y = coordinate (config->y, y, old_y);
 }
 
 static grub_err_t
-grub_cmd_hackbgrt (grub_extcmd_context_t ctxt __attribute__ ((unused)),
-                   int argc,
-                   char* argv[])
+update_bgrt (const struct hackbgrt_config *config)
 {
-  grub_size_t esp_arg_len;
-  hackbgrt_config_t config;
+  struct grub_acpi_rsdp_v20 *rsdp = grub_efi_find_configuration_table (&acpi20_guid);
+  struct grub_acpi_rsdp_v20 *new_rsdp = NULL;
+  struct xsdt *xsdt, *new_xsdt = NULL;
+  struct grub_acpi_bgrt *old = NULL, *table = NULL;
+  struct bitmap_header *image = NULL, *bmp = NULL;
+  grub_uint32_t count, used = 0, length;
+  int found = 0;
 
-  if (argc < 2)
-    return grub_error (GRUB_ERR_BAD_ARGUMENT, N_("EFI system partition (ESP) and image= argument expected"));
-  esp_arg_len = grub_strlen (argv[0]);
-  if (esp_arg_len < 5 || argv[0][0] != '(' || argv[0][esp_arg_len - 1] != ')')
-  {
-    return grub_error (GRUB_ERR_BAD_ARGUMENT, N_("format (hd0,gpt1) expected"));
-  }
-  config = hackbgrt_read_config (argv[0], (const char**) argv + 1, argc - 1);
-  if (! config)
-  {
-    grub_print_error ();
+  if (!rsdp && config->action != HACKBGRT_REPLACE)
+    return GRUB_ERR_NONE;
+  if (!rsdp || grub_memcmp (rsdp->rsdpv1.signature, GRUB_RSDP_SIGNATURE, 8) ||
+      rsdp->rsdpv1.revision < 2 || rsdp->length < sizeof (*rsdp) ||
+      grub_byte_checksum (rsdp, sizeof (rsdp->rsdpv1)) || grub_byte_checksum (rsdp, rsdp->length))
+    return grub_error (GRUB_ERR_BAD_DEVICE, "missing or invalid ACPI 2.0 RSDP");
+  xsdt = physical_ptr (rsdp->xsdt_addr);
+  if (!xsdt || grub_memcmp (xsdt->header.signature, "XSDT", 4) ||
+      xsdt->header.length < sizeof (*xsdt) || (xsdt->header.length - sizeof (*xsdt)) % 8 ||
+      grub_byte_checksum (xsdt, xsdt->header.length))
+    return grub_error (GRUB_ERR_BAD_DEVICE, "missing or invalid XSDT");
+
+  count = (xsdt->header.length - sizeof (*xsdt)) / sizeof (xsdt->entries[0]);
+  for (grub_uint32_t i = 0; i < count; i++)
+    if (is_bgrt (xsdt->entries[i]))
+      {
+        struct grub_acpi_bgrt *entry = physical_ptr (xsdt->entries[i]);
+        found = 1;
+        if (!old && entry->header.length == sizeof (*entry) && entry->version == 1 &&
+            entry->image_type == 0 && !grub_byte_checksum (entry, sizeof (*entry)))
+          old = entry;
+      }
+  if (config->action == HACKBGRT_REMOVE && !found)
+    return GRUB_ERR_NONE;
+  if (config->action == HACKBGRT_KEEP)
+    {
+      if (!found || (config->x == HACKBGRT_COORD_KEEP && config->y == HACKBGRT_COORD_KEEP))
+        return GRUB_ERR_NONE;
+      if (!old || !(bmp = physical_ptr (old->image_address)))
+        return grub_error (GRUB_ERR_BAD_DEVICE, "invalid firmware BGRT image");
+    }
+
+  /* Build independent copies so that a read, allocation or install failure
+     always leaves the firmware's current table and bitmap intact. */
+  if (grub_add (xsdt->header.length, sizeof (xsdt->entries[0]), &length))
+    return grub_error (GRUB_ERR_OUT_OF_RANGE, "XSDT too large");
+  new_rsdp = efi_alloc (GRUB_EFI_ACPI_RECLAIM_MEMORY, rsdp->length);
+  if (!new_rsdp)
     goto fail;
-  }
-  grub_dprintf ("hackbgrt", "starting hack\n");
-  hack_bgrt(config);
-  grub_print_error ();
-  grub_dprintf ("hackbgrt", "ending hack\n");
+  new_xsdt = efi_alloc (GRUB_EFI_ACPI_RECLAIM_MEMORY, length);
+  if (!new_xsdt)
+    goto fail;
+  new_xsdt->header = xsdt->header;
+  for (grub_uint32_t i = 0; i < count; i++)
+    if (!is_bgrt (xsdt->entries[i]))
+      new_xsdt->entries[used++] = xsdt->entries[i];
+
+  if (config->action != HACKBGRT_REMOVE)
+    {
+      table = efi_alloc (GRUB_EFI_ACPI_RECLAIM_MEMORY, sizeof (*table));
+      if (!table)
+        goto fail;
+      if (config->action == HACKBGRT_KEEP)
+        *table = *old;
+      else
+        {
+          image = bmp = load_bmp (config->image_path);
+          if (!image)
+            goto fail;
+          grub_memset (table, 0, sizeof (*table));
+          grub_memcpy (table->header.signature, "BGRT", 4);
+          table->header.length = sizeof (*table);
+          table->header.revision = 1;
+          grub_memcpy (table->header.oemid, "GRUB_2", 6);
+          grub_memcpy (table->header.oemtable, "HackBGRT", 8);
+          table->header.oemrev = 1;
+          grub_memcpy (table->header.creator_id, "GRUB", 4);
+          table->header.creator_rev = 1;
+          table->version = 1;
+          table->image_address = (grub_addr_t) image;
+        }
+      set_position (table, config, bmp, old);
+      /* Only firmware can attest that its original logo was drawn here.
+         Preserve the rotation bits when moving an existing image. */
+      if (config->action == HACKBGRT_KEEP &&
+          (table->image_offset_x != old->image_offset_x || table->image_offset_y != old->image_offset_y))
+        table->status &= ~1U;
+      table->header.checksum = 0;
+      table->header.checksum = -grub_byte_checksum (table, sizeof (*table));
+      new_xsdt->entries[used++] = (grub_addr_t) table;
+    }
+  new_xsdt->header.length = sizeof (*xsdt) + used * sizeof (xsdt->entries[0]);
+  new_xsdt->header.checksum = 0;
+  new_xsdt->header.checksum = -grub_byte_checksum (new_xsdt, new_xsdt->header.length);
+  grub_memcpy (new_rsdp, rsdp, rsdp->length);
+  new_rsdp->xsdt_addr = (grub_addr_t) new_xsdt;
+  new_rsdp->checksum = 0;
+  new_rsdp->checksum = -grub_byte_checksum (new_rsdp, new_rsdp->length);
+  if (grub_efi_system_table->boot_services->install_configuration_table (&acpi20_guid, new_rsdp) != GRUB_EFI_SUCCESS)
+    {
+      grub_error (GRUB_ERR_IO, "firmware refused to install the updated ACPI table");
+      goto fail;
+    }
+  if (rsdp == published_rsdp)
+    {
+      if (published_image && published_image == bmp)
+        image = published_image;
+      else
+        efi_free (published_image);
+      efi_free (published_bgrt);
+      efi_free (published_xsdt);
+      efi_free (published_rsdp);
+    }
+  published_rsdp = new_rsdp;
+  published_xsdt = new_xsdt;
+  published_bgrt = table;
+  published_image = image;
+  return GRUB_ERR_NONE;
+
 fail:
-  grub_dprintf ("hackbgrt", "free some memory\n");
-  if (config)
-    hackbgrt_free_config (config);
-  grub_dprintf ("hackbgrt", "end of my code\n");
+  efi_free (image);
+  efi_free (table);
+  efi_free (new_xsdt);
+  efi_free (new_rsdp);
   return grub_errno;
 }
 
-static grub_extcmd_t cmd;
-
-GRUB_MOD_INIT(hackbgrt)
+static grub_err_t
+grub_cmd_hackbgrt (grub_command_t cmd __attribute__ ((unused)), int argc, char **argv)
 {
-  cmd = grub_register_extcmd (
-      "hackbgrt",
-      grub_cmd_hackbgrt,
-      GRUB_COMMAND_FLAG_BLOCKS,
-      N_("EFI_PARTITION image=/relative/path/to/bmp|keep|remove[,x=123|center|keep,y=456|center|keep][,weight=1] [image=...]*"),
-      N_("Change the BGRT image."),
-      0
-  );
+  struct hackbgrt_config config = { 0 };
+  if (argc < 2)
+    return grub_error (GRUB_ERR_BAD_ARGUMENT, N_("EFI system partition (ESP) and image= argument expected"));
+  grub_size_t len = grub_strlen (argv[0]);
+  if (len < 3 || argv[0][0] != '(' || argv[0][len - 1] != ')')
+    return grub_error (GRUB_ERR_BAD_ARGUMENT, N_("format (hd0,gpt1) expected"));
+  grub_err_t err = hackbgrt_read_config (argv[0], argc - 1, argv + 1, &config);
+  if (!err)
+    err = update_bgrt (&config);
+  grub_free (config.image_path);
+  return err;
 }
 
-GRUB_MOD_FINI(hackbgrt)
+static grub_command_t cmd;
+
+GRUB_MOD_INIT (hackbgrt)
 {
-  grub_unregister_extcmd (cmd);
+  cmd = grub_register_command_lockdown ("hackbgrt", grub_cmd_hackbgrt,
+      N_("EFI_PARTITION image=/path/to/bmp|keep|remove[,x=N|center|keep,y=N|center|keep][,weight=N] [image=...]"),
+      N_("Change the BGRT image."));
+}
+
+GRUB_MOD_FINI (hackbgrt)
+{
+  grub_unregister_command (cmd);
 }

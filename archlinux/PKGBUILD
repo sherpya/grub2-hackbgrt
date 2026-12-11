@@ -1,52 +1,46 @@
-# vim: set et sw=2 sts=2 ts=2:
 # Maintainer: Cyrille Pontvieux <cyrille [at] enialis [dot] net>
 
-# "1" to enable IA32-EFI build in Arch x86_64, "0" to disable
-_ia32_efi_in_arch_x64="0"
-_grubver="2.04"
-
-[ "${CARCH}" = "x86_64" ] && _target_arch="x86_64"
-[ "${CARCH}" == "i686" ] && _target_arch="i386"
-_build_platforms="${_target_arch}"
-[ "${CARCH}" = "x86_64" ] && [ "${_ia32_efi_in_arch_x64}" = "1" ] && _build_platforms+=" i386"
+# Local package recipe. Run makepkg from this directory in the module checkout.
+_ia32_efi_in_arch_x64=0
 
 pkgname=grub2-hackbgrt
 pkgver=0.3.0
-pkgrel=1
-pkgdesc="Hack BGRT for Grub2 (EFI)"
+pkgrel=2
+pkgdesc="Hack BGRT for GRUB 2 (EFI)"
 arch=('x86_64' 'i686')
 url="https://github.com/jrd/${pkgname}"
-license=('GPL3')
+license=('GPL-3.0-or-later')
 depends=('grub')
-makedepends=(
-  'autogen'
-  'gettext'
-  'git'
-  'help2man'
-  'python'
-  'texinfo'
-)
-options=('!buildflags')
+makedepends=('git' 'gettext' 'python' 'texinfo' 'autoconf-archive')
+options=('!buildflags' '!strip')
 install=${pkgname}.install
 backup=(etc/grub.d/01_hackbgrt)
-source=("${pkgname}-${pkgver}.tar.gz::https://github.com/jrd/${pkgname}/archive/${pkgver}.tar.gz")
-sha256sums=('SKIP')
+
+_build_platforms=(x86_64)
+if [[ $CARCH == i686 ]]; then
+  _build_platforms=(i386)
+elif [[ $_ia32_efi_in_arch_x64 == 1 ]]; then
+  _build_platforms+=(i386)
+fi
 
 prepare() {
-  cd ${srcdir}/${pkgname}-${pkgver}
-  grubver=${_grubver} make prepare
+  mkdir -p "$srcdir/$pkgname"
+  cp -R "$startdir/../src" "$startdir/../Makefile" "$srcdir/$pkgname/"
+  git -C "$startdir/../grub" archive --prefix=grub/ HEAD | tar -x -C "$srcdir/$pkgname"
+  make -C "$srcdir/$pkgname" prepare
 }
 
 build() {
-  cd ${srcdir}/${pkgname}-${pkgver}
-  for _platform in $_build_platforms; do
-    grubver=${_grubver} platform=${_platform} make compile
+  local platform
+  for platform in "${_build_platforms[@]}"; do
+    make -C "$srcdir/$pkgname" platform="$platform"
   done
 }
 
 package() {
-  cd ${srcdir}/${pkgname}-${pkgver}
-  for _platform in $_build_platforms; do
-    grubver=${_grubver} platform=${_platform} DESTDIR=${pkgdir} make install-module install-lst install-grub-hackbgrt-conf
+  local platform
+  for platform in "${_build_platforms[@]}"; do
+    make -C "$srcdir/$pkgname" platform="$platform" DESTDIR="$pkgdir" \
+      install-module install-lst install-grub-hackbgrt-conf
   done
 }
