@@ -1,0 +1,44 @@
+# Ventoy 1.1.19, custom_boot_uefi. Only for the selected Windows and Linux ISOs.
+# A .vcfg replaces the default ISO handler, so keep Ventoy's secondary menu
+# and pass the selected boot mode to its own UEFI loader.
+function hackbgrt_boot_iso {
+    set vt_chosen_path="$vtoy_chosen_path"
+    set vt_chosen_name="$vtoy_chosen_file"
+    set logo_iso="${vtoy_iso_part}${vt_chosen_path}"
+    vt_file_size "$logo_iso" vt_chosen_size
+    vt_parse_iso_volume "$logo_iso" vt_system_id vt_volume_id vt_volume_space
+    if vt_is_udf "$logo_iso"; then
+        set ventoy_fs_probe=udf
+    else
+        set ventoy_fs_probe=iso9660
+        ventoy_reset_nojoliet
+    fi
+    if [ -d (loop)/ ]; then
+        loopback -d loop
+    fi
+    if ! loopback loop "$logo_iso"; then
+        return
+    fi
+    get_os_type (loop)
+    if vt_need_secondary_menu "$vt_chosen_name"; then
+        vt_show_secondary_menu "$vt_chosen_path" "$vtoy_os" $vt_chosen_size
+        if [ "$VTOY_SECOND_EXIT" = "1" ]; then
+            return
+        fi
+    fi
+    if [ "$vtoy_os" = "Windows" -o "$vtoy_os" = "Linux" ]; then
+        if [ -f ${vtoy_iso_part}/ventoy/hackbgrt.mod -a -f ${vtoy_iso_part}/ventoy/logo.bmp ]; then
+            if insmod ${vtoy_iso_part}/ventoy/hackbgrt.mod; then
+                hackbgrt ${vtoy_iso_part} image=/ventoy/logo.bmp
+            fi
+        fi
+    fi
+    ventoy_iso_busybox_ver
+    if vt_check_mode 0 "$vt_chosen_name"; then
+        uefi_iso_memdisk "$vtoy_iso_part" "$vt_chosen_path"
+    else
+        uefi_iso_menu_func "$vtoy_iso_part" "$vt_chosen_path"
+    fi
+    vt_secondary_recover_mode
+}
+hackbgrt_boot_iso

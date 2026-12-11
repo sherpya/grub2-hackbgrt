@@ -1,0 +1,15 @@
+{
+    "theme": {
+        "gfxmode": "1920x1080"
+    },
+    "custom_boot_uefi": [
+        {
+            "file": "/iso/ubuntu-26.10-desktop-amd64.iso",
+            "vcfg": "/ventoy/hackbgrt.vcfg"
+        },
+        {
+            "file": "/iso/Windows11_Client_x64_it-it_26300_9457.iso",
+            "vcfg": "/ventoy/hackbgrt.vcfg"
+        }
+    ]
+}
