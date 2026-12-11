@@ -9,7 +9,6 @@
 
 
 grub_err_t hackbgrt_parse_param (const char* param, const char* esp_path, hackbgrt_config_t config, int* image_weight_sum_p);
-char** hackbgrt_strsplit (char* s, const char separator);
 char* hackbgrt_strsep (char** stringp, const char separator);
 int hackbgrt_parse_coordinate(const char* str, enum hackbgrt_action action);
 void hackbgrt_set_config_with_random(const char* esp_path, hackbgrt_config_t config, enum hackbgrt_action action, const char* path, int x, int y, int weight, int* weight_sum_p);
@@ -26,8 +25,11 @@ hackbgrt_read_config (const char* esp_path, const char* params[], const grub_siz
   for (grub_size_t i = 0; i < params_count; i++)
   {
     param = params[i];
-    hackbgrt_parse_param (param, esp_path, config, &image_weight_sum);
-    grub_print_error ();
+    if (hackbgrt_parse_param (param, esp_path, config, &image_weight_sum))
+    {
+      hackbgrt_free_config (config);
+      return NULL;
+    }
   }
   grub_dprintf ("hackbgrt", "config is read\n");
   return config;
@@ -48,10 +50,12 @@ hackbgrt_parse_param (const char* param, const char* esp_path, hackbgrt_config_t
   grub_dprintf("hackbgrt", "HackBGRT: param '%s' will be parsed\n", param);
   grub_errno = GRUB_ERR_NONE;
   char* param_dup = grub_strdup (param);
-  char** var_values = hackbgrt_strsplit (param_dup, ',');
-  for (char** var_value_p = var_values; *var_value_p != NULL; var_value_p += sizeof (char*))
+  if (!param_dup)
+    return grub_errno;
+  char* rest = param_dup;
+  char* var_value;
+  while ((var_value = hackbgrt_strsep (&rest, ',')) != NULL)
   {
-    char* var_value = *var_value_p;
     if (grub_strlen (var_value) == 0)
       continue;
     char* value = var_value;
@@ -76,11 +80,11 @@ hackbgrt_parse_param (const char* param, const char* esp_path, hackbgrt_config_t
     }
   }
   if (grub_errno != GRUB_ERR_NONE)
-    goto fail;
+    goto out;
   if (image_path == NULL)
   {
     grub_error (GRUB_ERR_READ_ERROR, "image variable should be defined in parameter: %s", param);
-    goto fail;
+    goto out;
   }
   else
   {
@@ -99,7 +103,7 @@ hackbgrt_parse_param (const char* param, const char* esp_path, hackbgrt_config_t
     else if (grub_strncmp(image_path, "/", 1) != 0)
     {
       grub_error (GRUB_ERR_READ_ERROR, "image variable should define a BMP image path or 'keep' or 'remove': %s", param);
-      goto fail;
+      goto out;
     }
   }
   if (image_x_str != NULL)
@@ -109,38 +113,10 @@ hackbgrt_parse_param (const char* param, const char* esp_path, hackbgrt_config_t
   if (image_weight_str != NULL)
     image_weight = (int) grub_strtoul (image_weight_str, 0, 10);
   hackbgrt_set_config_with_random(esp_path, config, action, image_path, image_x, image_y, image_weight, image_weight_sum_p);
-  goto succeed;
-fail:
-  grub_print_error ();
-succeed:
+out:
   grub_dprintf("hackbgrt", "HackBGRT: param '%s' parsed, free some memory\n", param);
-  grub_free (var_values);
   grub_free (param_dup);
   return grub_errno;
-}
-
-char**
-hackbgrt_strsplit (char* s, const char separator)
-{
-  grub_size_t count = 2; // n + 1 intervals, last one is null
-  char** ret;
-
-  for (char* c = (char*) s; *c; c++)
-    if (*c == separator)
-      count++;
-  ret = (char**) grub_malloc (sizeof (char*) * count);
-  char** elem_p = ret;
-  for (char* part = s; part;)
-  {
-    char* elem = hackbgrt_strsep (&part, separator);
-    if (elem)
-    {
-      *elem_p = elem;
-      elem_p += sizeof (char*);
-    }
-  }
-  *elem_p = NULL;
-  return ret;
 }
 
 char*
@@ -150,7 +126,7 @@ hackbgrt_strsep (char** stringp, const char separator)
   if (begin == NULL)
     return NULL;
   char* end = grub_strchr (begin, separator);
-  if (*end)
+  if (end)
   {
     *end++ = '\0';
     *stringp = end;

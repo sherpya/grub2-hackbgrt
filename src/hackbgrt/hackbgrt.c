@@ -489,18 +489,13 @@ grub_cmd_hackbgrt (grub_extcmd_context_t ctxt __attribute__ ((unused)),
   }
   config = hackbgrt_read_config (argv[0], (const char**) argv + 1, argc - 1);
   if (! config)
-  {
-    grub_print_error ();
-    goto fail;
-  }
+    return grub_errno;
   grub_dprintf ("hackbgrt", "starting hack\n");
   hack_bgrt(config);
   grub_print_error ();
   grub_dprintf ("hackbgrt", "ending hack\n");
-fail:
   grub_dprintf ("hackbgrt", "free some memory\n");
-  if (config)
-    hackbgrt_free_config (config);
+  hackbgrt_free_config (config);
   grub_dprintf ("hackbgrt", "end of my code\n");
   return grub_errno;
 }
